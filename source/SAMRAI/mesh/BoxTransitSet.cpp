@@ -808,10 +808,15 @@ BoxTransitSet::adjustLoad(
       if (main_bin.getSumLoad() <= high_load && main_bin.getSumLoad() >= low_load) break;
 
       /*
-       * Skip breaking if adding/subtracting the min load overshoots the range and worsens distance to range.
+       * For cell-count loading, skip breaking if adding/subtracting the
+       * minimum load overshoots the range and worsens distance to range.
+       * For linear loading, the modeled minimum is not a lower bound on
+       * normalized transfers. Let the cutter evaluate actual candidates.
        */
-      if (tbox::MathUtilities<double>::Abs(main_bin.getSumLoad() - 0.5 * (high_load + low_load)) <=
-          0.5 * d_pparams->getMinBoxLoad()) {
+      if (!d_pparams->usingLinearLoad() &&
+          tbox::MathUtilities<double>::Abs(
+             main_bin.getSumLoad() - 0.5 * (high_load + low_load)) <=
+             0.5 * d_pparams->getMinBoxLoad()) {
          break;
       }
 
@@ -1057,6 +1062,7 @@ BoxTransitSet::adjustLoadByBreaking(
             breakoff_item_weights,
             breakoff,
             *d_pparams);
+      TBOX_ASSERT(using_workload || breakoff_item_weights.size() == breakoff.size());
       size_t breakoff_item_index = 0;
       for (hier::BoxContainer::const_iterator bi = breakoff.begin();
            bi != breakoff.end();
@@ -1101,7 +1107,7 @@ BoxTransitSet::adjustLoadByBreaking(
          main_bin.insert(give_box_in_transit);
          actual_transfer += give_box_in_transit.getLoad();
       }
-      LoadType leftover_amt = breakbox.getLoad() - 
+      LoadType leftover_amt = breakbox.getLoad() -
                               static_cast<LoadType>(breakoff_amt);
       std::vector<double> leftover_item_weights;
       const double leftover_weight = using_workload ? 0.0 :
@@ -1109,6 +1115,7 @@ BoxTransitSet::adjustLoadByBreaking(
             leftover_item_weights,
             leftover,
             *d_pparams);
+      TBOX_ASSERT(using_workload || leftover_item_weights.size() == leftover.size());
       size_t leftover_item_index = 0;
       for (hier::BoxContainer::const_iterator bi = leftover.begin();
            bi != leftover.end();

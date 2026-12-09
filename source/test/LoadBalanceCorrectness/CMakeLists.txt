@@ -37,3 +37,22 @@ samrai_add_tests(
   EXECUTABLE lbcorrectness
   INPUTS ${test_inputs}
   PARALLEL TRUE)
+
+# Invariant tests do not depend on the partition-specific binary baselines.
+blt_add_executable(
+  NAME linear-load-guard
+  SOURCES main-linear-load-guard.cpp
+  DEPENDS_ON ${lbcorrectness_depends})
+set_target_properties(linear-load-guard PROPERTIES LINKER_LANGUAGE CXX)
+target_compile_definitions(linear-load-guard PUBLIC TESTING=1)
+
+if (ENABLE_MPI)
+  foreach (tasks 1 2 3 4)
+    blt_add_test(
+      NAME linear-load-guard-${tasks}
+      COMMAND linear-load-guard
+      NUM_MPI_TASKS ${tasks})
+  endforeach ()
+else ()
+  blt_add_test(NAME linear-load-guard COMMAND linear-load-guard)
+endif ()

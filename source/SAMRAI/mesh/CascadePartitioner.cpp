@@ -36,6 +36,7 @@
 #include <fstream>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <set>
 #include <vector>
 
@@ -673,7 +674,8 @@ CascadePartitioner::loadBalanceBoxLevel(
       const PartitioningParams::LoadModel restore_load_model =
          d_pparams->getLoadModel();
       d_pparams->setLoadModel(
-         PartitioningParams::LoadModel::cellCount(d_dim, 0.0));
+         PartitioningParams::LoadModel::cellCount(
+            d_dim, restore_load_model.getArtificialMinimum()));
       partitionByCascade(
          balance_box_level,
          balance_to_reference,
@@ -773,9 +775,12 @@ CascadePartitioner::loadBalanceBoxLevel(
 
 /*
  *************************************************************************
- * Run one or more split-producing cascade passes.  Return immediately when
- * the global modeled load converges; otherwise, finish with a correction pass
- * that redistributes the final boxes without changing their geometry.
+ * Run one or more guarded split-producing cascade passes.  Keep the input
+ * peak as a fixed ceiling for all iterations, including whole-box correction.
+ * Mandatory max-size cuts have already been applied before this ceiling is
+ * computed.  The guard concerns the linear model, not measured execution time.
+ * Stop when the recomputed peak meets the balance tolerance.  A stable global
+ * total only stops further splitting; it does not establish rank balance.
  *************************************************************************
  */
 void
@@ -794,46 +799,52 @@ CascadePartitioner::partitionByCascadeIteratively(
       return;
    }
 
+   const LoadType original_max_load = d_local_work_max;
    const bool convergence_requested = d_max_linear_load_iterations > 1;
-   bool load_converged = false;
+   bool total_load_stable = false;
+   bool split_rejected = false;
    for (int linear_load_iteration = 1;
         linear_load_iteration <= d_max_linear_load_iterations;
         ++linear_load_iteration) {
       const LoadType partition_work_sum = d_global_work_sum;
 
-      partitionByCascade(
+      if (!partitionByCascadeWithLoadGuard(
          balance_box_level,
          balance_to_reference,
-         use_vouchers,
-         true);
-
-      const LoadType local_load = computeLocalLoad(balance_box_level);
-      globalWorkReduction(
-         local_load,
-         (balance_box_level.getLocalNumberOfBoxes() != 0));
-      d_global_work_avg = d_global_work_sum / rank_group.size();
-
-      if (!std::isfinite(d_global_work_avg) || d_global_work_avg <= 0.0) {
-         TBOX_ERROR(
-            d_object_name << "::partitionByCascadeIteratively error:\n"
-            << "The recomputed linear-load model produced a non-positive "
-            << "or non-finite global average load.\n");
+         true,
+         rank_group,
+         original_max_load)) {
+         split_rejected = true;
+         break;
       }
 
-      const double convergence_scale =
+      const double total_load_scale =
          tbox::MathUtilities<double>::Max(
             1.0,
             tbox::MathUtilities<double>::Max(
                std::fabs(partition_work_sum),
                std::fabs(d_global_work_sum)));
-      const double convergence_tolerance =
+      const double total_load_tolerance =
          tbox::MathUtilities<double>::Max(
             d_pparams->getLoadComparisonTol(),
             64.0 * std::numeric_limits<double>::epsilon() *
-            convergence_scale);
-      load_converged =
+            total_load_scale);
+      total_load_stable =
          std::fabs(d_global_work_sum - partition_work_sum) <=
-         convergence_tolerance;
+         total_load_tolerance;
+
+      // Both quantities come from recomputing the candidate geometry, not
+      // the conserved, normalized loads used inside the cascade.  Checking
+      // the peak is sufficient for the slowest-rank objective; it does not
+      // require every underloaded rank to be within a symmetric tolerance.
+      const double acceptable_peak =
+         (1.0 + d_flexible_load_tol) * d_global_work_avg;
+      const double balance_roundoff_tolerance =
+         64.0 * std::numeric_limits<double>::epsilon() *
+         tbox::MathUtilities<double>::Max(
+            d_global_work_avg, d_local_work_max);
+      const bool peak_balanced =
+         d_local_work_max <= acceptable_peak + balance_roundoff_tolerance;
 
       if (d_print_steps && d_mpi.getRank() == 0) {
          tbox::plog << d_object_name
@@ -841,34 +852,153 @@ CascadePartitioner::partitionByCascadeIteratively(
                     << linear_load_iteration
                     << ": partition input=" << partition_work_sum
                     << ", recomputed output=" << d_global_work_sum
-                    << ", converged=" << load_converged << std::endl;
+                    << ", total_stable=" << total_load_stable
+                    << ", maximum=" << d_local_work_max
+                    << ", average=" << d_global_work_avg
+                    << ", acceptable_peak=" << acceptable_peak
+                    << ", peak_balanced=" << peak_balanced << std::endl;
       }
 
-      if (load_converged) {
+      if (peak_balanced) {
          return;
+      }
+      if (total_load_stable) {
+         // The model's total has stopped changing, but the current placement
+         // still misses the peak target.  Try whole-box correction below.
+         break;
       }
    }
 
-   if (convergence_requested && !load_converged && d_mpi.getRank() == 0) {
+   if (convergence_requested && !total_load_stable && !split_rejected &&
+       d_mpi.getRank() == 0) {
       TBOX_WARNING(
          d_object_name << "::partitionByCascadeIteratively warning:\n"
-         << "Additional linear-load iterations did not converge after "
+         << "Linear-load iterations did not reach the peak balance target after "
          << d_max_linear_load_iterations << " split-producing passes. "
          << "Performing the final correction pass.\n");
    }
 
    /*
-    * The most recent reduction describes the current box geometry exactly,
-    * but equality of global load sums does not imply that every split box
-    * retained its exact modeled load.  Reinsert the current boxes with their
-    * recomputed loads.  Disabling box breaking prevents this redistribution
-    * from making those loads stale again by changing box geometry.
+    * The peak target was not reached, even if the global total stabilized.
+    * Reinsert the current boxes with their recomputed loads.  Disabling box
+    * breaking prevents this redistribution from making those loads stale
+    * again by changing box geometry.  Keep the original-peak guard in force.
     */
-   partitionByCascade(
+   partitionByCascadeWithLoadGuard(
       balance_box_level,
       balance_to_reference,
-      use_vouchers,
-      false);
+      false,
+      rank_group,
+      original_max_load);
+}
+
+/*
+ *************************************************************************
+ * Tries a new partition and commit it only if its maximum modeled rank load
+ * stays within the origina peak.
+ *************************************************************************
+ */
+bool
+CascadePartitioner::partitionByCascadeWithLoadGuard(
+   hier::BoxLevel& balance_box_level,
+   hier::Connector* balance_to_reference,
+   bool allow_box_breaking,
+   const tbox::RankGroup& rank_group,
+   LoadType original_max_load) const
+{
+   TBOX_ASSERT(d_pparams->usingLinearLoad());
+   TBOX_ASSERT(!d_workload_level);
+   if (!std::isfinite(original_max_load) || original_max_load <= 0.0) {
+      TBOX_ERROR(d_object_name << ": linear-load peak guard requires a "
+         << "positive, finite input maximum rank load.\n");
+   }
+
+   //save the current load statistics
+   const LoadType saved_work_sum = d_global_work_sum;
+   const LoadType saved_work_avg = d_global_work_avg;
+   const LoadType saved_work_max = d_local_work_max;
+   const size_t saved_num_owners = d_num_initial_owners;
+
+   //create private trial metadata, reference is the existing lower-level mesh
+   hier::BoxLevel trial_box_level(balance_box_level);
+   std::unique_ptr<hier::Connector> trial_to_reference;
+   std::unique_ptr<hier::Connector> reference_to_trial;
+   if (balance_to_reference) {
+      trial_to_reference =
+         std::make_unique<hier::Connector>(*balance_to_reference);
+      reference_to_trial = std::make_unique<hier::Connector>(
+         balance_to_reference->getTranspose());
+      trial_to_reference->setBase(trial_box_level, true);
+      reference_to_trial->setHead(trial_box_level, true);
+      // Connector copies initially point at the original transposes.  Link
+      // only the copies so rejected trials cannot change the caller's graph.
+      trial_to_reference->setTranspose(reference_to_trial.get(), false);
+   }
+
+   //run the cascade on the trial using the candidate collection of boxes and the candidate connector
+   //linking those trial boxes to the fixed reference level
+   partitionByCascade(
+      trial_box_level, trial_to_reference.get(), false, allow_box_breaking);
+
+   // Evaluate geometry directly: normalized carried loads omit the added
+   // ghosts and per-box costs and cannot enforce the peak-load ceiling.
+   LoadType trial_local_load = computeLocalLoad(trial_box_level);
+   if (!std::isfinite(trial_local_load)) {
+      // Make invalid local sums visible on every rank, including MPI_MAX.
+      trial_local_load = std::numeric_limits<double>::infinity();
+   }
+   globalWorkReduction(
+      trial_local_load, trial_box_level.getLocalNumberOfBoxes() != 0);
+   d_global_work_avg = d_global_work_sum / rank_group.size();
+
+   const double roundoff_tolerance =
+      64.0 * std::numeric_limits<double>::epsilon() * original_max_load;
+   const bool accept =
+      std::isfinite(d_global_work_sum) &&
+      std::isfinite(d_local_work_max) &&
+      d_local_work_max <= original_max_load + roundoff_tolerance;
+
+   if (d_print_steps && d_mpi.getRank() == 0) {
+      tbox::plog << d_object_name << ": linear-load peak guard: "
+                 << (allow_box_breaking ? "split" : "whole-box")
+                 << " pass, original_max=" << original_max_load
+                 << ", candidate_max=" << d_local_work_max
+                 << ", accepted=" << accept << std::endl;
+   }
+
+   if (!accept) {
+      if (d_mpi.getRank() == 0) {
+         tbox::pout << d_object_name << ": linear-load peak guard rejected "
+                    << (allow_box_breaking ? "split" : "whole-box")
+                    << " pass: candidate_max=" << d_local_work_max
+                    << ", original_max=" << original_max_load
+                    << ", candidate_total=" << d_global_work_sum
+                    << "; retaining input boxes."
+                    << std::endl;
+      }
+      d_global_work_sum = saved_work_sum;
+      d_global_work_avg = saved_work_avg;
+      d_local_work_max = saved_work_max;
+      d_num_initial_owners = saved_num_owners;
+      return false;
+   }
+
+   hier::BoxLevel::swap(balance_box_level, trial_box_level);
+   if (balance_to_reference) {
+      hier::Connector& reference_to_balance =
+         balance_to_reference->getTranspose();
+      // Copy only neighborhoods: Connector assignment would overwrite the
+      // caller's transpose pointers/ownership with pointers to trial objects.
+      balance_to_reference->copyNeighborhoods(*trial_to_reference);
+      balance_to_reference->setBase(balance_box_level);
+      balance_to_reference->setWidth(
+         trial_to_reference->getConnectorWidth(), true);
+      reference_to_balance.copyNeighborhoods(*reference_to_trial);
+      reference_to_balance.setHead(balance_box_level);
+      reference_to_balance.setWidth(
+         reference_to_trial->getConnectorWidth(), true);
+   }
+   return true;
 }
 
 /*
@@ -1262,6 +1392,7 @@ CascadePartitioner::computeLocalLoad(
       return static_cast<LoadType>(load);
    }
 
+   TBOX_ASSERT(d_pparams);
    for (hier::BoxContainer::const_iterator ni = boxes.begin();
         ni != boxes.end();
         ++ni) {
@@ -1287,7 +1418,9 @@ CascadePartitioner::computeNonUniformWorkLoad(
             getWorkloadDataId(patch_level.getLevelNumber()),
             patch->getBox());
 
-      load += patch_work;
+      // Match the per-patch floor applied by VoucherTransitLoad::setWorkload().
+      load += tbox::MathUtilities<double>::Max(
+         patch_work, d_pparams->getArtificialMinimumLoad());
    }
    return static_cast<LoadType>(load);
 }
@@ -1296,6 +1429,7 @@ CascadePartitioner::LoadType
 CascadePartitioner::computeLocalZones(
    const hier::BoxLevel& box_level) const
 {
+   TBOX_ASSERT(d_pparams);
    double load = 0.0;
    const hier::BoxContainer& boxes = box_level.getBoxes();
    for (hier::BoxContainer::const_iterator ni = boxes.begin();

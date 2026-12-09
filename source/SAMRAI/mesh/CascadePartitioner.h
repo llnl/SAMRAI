@@ -50,6 +50,14 @@ namespace mesh {
  * The default behavior of this class is to do uniform load balancing, treating
  * all cells of a level as having equal load value.
  *
+ * With linear loading, a candidate cascade pass is committed only when its
+ * maximum modeled rank load does not exceed the original maximum, up to
+ * roundoff.  The model is evaluated directly on the candidate boxes, including
+ * newly created ghosts and per-box costs.  Rejected split passes fall back to
+ * guarded whole-box redistribution.  This ceiling is established after any
+ * mandatory max-size cuts, applies to the uniform linear phase, and does not
+ * bound measured execution time or a subsequent non-uniform workload phase.
+ *
  * <b> Input Parameters </b>
  *
  * <b> Definitions: </b>
@@ -381,8 +389,12 @@ private:
    computeIdealBoxWidth() const;
 
    /*!
-    * @brief Re-run cascade partitioning until post-split linear load
-    * converges.  For non-linear loading, this performs one cascade pass.
+    * @brief Re-run cascade partitioning until the recomputed modeled peak
+    * meets the balance tolerance.  A stable total with an imbalanced peak
+    * triggers whole-box correction, not successful convergence.
+    * For non-linear loading, this performs one cascade pass.
+    * Linear candidates are accepted only if their recomputed maximum
+    * rank load does not exceed the input maximum (up to roundoff).
     */
    void
    partitionByCascadeIteratively(
@@ -390,6 +402,22 @@ private:
       hier::Connector* balance_to_reference,
       bool use_vouchers,
       const tbox::RankGroup& rank_group) const;
+
+   /*!
+    * @brief Try a linear-load cascade pass on private box/connector metadata.
+    *
+    * Commit only if the maximum unnormalized modeled rank load is no greater
+    * than original_max_load.  A rejected pass leaves the input metadata and
+    * reduced work parameters unchanged.  All ranks participate; no collective
+    * is introduced in the individual box-cutting or connector-update paths.
+    */
+   bool
+   partitionByCascadeWithLoadGuard(
+      hier::BoxLevel& balance_box_level,
+      hier::Connector* balance_to_reference,
+      bool allow_box_breaking,
+      const tbox::RankGroup& rank_group,
+      LoadType original_max_load) const;
 
    /*!
     * *@brief Implements the cascade partitioner algorithm.
