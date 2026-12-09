@@ -85,7 +85,28 @@ namespace mesh {
  *   Boolean parameter to turn on the optional voucher method for passing
  *   around workload during the cascade algorithm.  Note that non-uniform
  *   load balancing always uses the voucher method regardless of this
- *   parameter's value.
+ *   parameter's value.  Not supported together with using_linear_load.
+ *
+ *   - \b using_linear_load
+ *   Per-level boolean array.  If true for a level, the load of a box is
+ *   modeled as slope*(number of cells in the box grown by the ghost width)
+ *   + intercept, instead of the cell count.  If fewer values than levels
+ *   are given, the last value applies to all finer levels.
+ *
+ *   - \b linear_load_slope
+ *   Per-level array of slopes for the linear load model.  Must be
+ *   non-negative, and the modeled load of a minimum-size ghost-grown box
+ *   must be positive.  The last value applies to finer levels.
+ *
+ *   - \b linear_load_intercept
+ *   Per-level array of per-box intercepts for the linear load model.
+ *   The last value applies to finer levels.
+ *
+ *   - \b max_linear_load_iterations
+ *   Maximum number of split-producing passes made when the linear load
+ *   model is used.  A no-breaking correction pass follows and is not
+ *   counted in this limit.  Values greater than one request additional
+ *   passes to recompute loads of newly created boxes.
  *
  * <b> Details: </b> <br>
  * <table>
@@ -126,6 +147,38 @@ namespace mesh {
  *     <td>bool</td>
  *     <td>FALSE</td>
  *     <td>TRUE or FALSE</td>
+ *     <td>opt</td>
+ *     <td>Not written to restart. Value in input db used.</td>
+ *   </tr>
+ *   <tr>
+ *     <td>using_linear_load</td>
+ *     <td>bool[]</td>
+ *     <td>FALSE</td>
+ *     <td>TRUE or FALSE</td>
+ *     <td>opt</td>
+ *     <td>Not written to restart. Value in input db used.</td>
+ *   </tr>
+ *   <tr>
+ *     <td>linear_load_slope</td>
+ *     <td>double[]</td>
+ *     <td>1.0</td>
+ *     <td>0-</td>
+ *     <td>opt</td>
+ *     <td>Not written to restart. Value in input db used.</td>
+ *   </tr>
+ *   <tr>
+ *     <td>linear_load_intercept</td>
+ *     <td>double[]</td>
+ *     <td>0.0</td>
+ *     <td>Any value, with restriction that computed linear load for min box size size is > 0</td>
+ *     <td>opt</td>
+ *     <td>Not written to restart. Value in input db used.</td>
+ *   </tr>
+ *   <tr>
+ *     <td>max_linear_load_iterations</td>
+ *     <td>int</td>
+ *     <td>1</td>
+ *     <td>1-</td>
  *     <td>opt</td>
  *     <td>Not written to restart. Value in input db used.</td>
  *   </tr>

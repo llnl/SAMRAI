@@ -212,6 +212,15 @@ runCase(
       }
    }
    if (to_reference) {
+      // Both Connectors must be finalized after the guard commits or rejects
+      // a trial.  Check this first: getBase()/getHead() and the overlap
+      // checks below assume finalized Connectors.
+      if (!to_reference->isFinalized() || !from_reference->isFinalized()) {
+         tbox::perr << "FAILED " << name
+                    << ": Connector not finalized after load balance."
+                    << std::endl;
+         return failures + 1;
+      }
       if (&to_reference->getTranspose() != from_reference ||
           &from_reference->getTranspose() != to_reference ||
           &to_reference->getBase() != &balanced ||

@@ -895,7 +895,7 @@ CascadePartitioner::partitionByCascadeIteratively(
 /*
  *************************************************************************
  * Tries a new partition and commit it only if its maximum modeled rank load
- * stays within the origina peak.
+ * stays within the original peak.
  *************************************************************************
  */
 bool
