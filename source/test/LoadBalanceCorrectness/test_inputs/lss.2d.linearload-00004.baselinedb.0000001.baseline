@@ -8,7 +8,12 @@ postbalance_BoxLevel_0 {
    dim = 2
    mapped_boxes {
       HIER_BOX_CONTAINER_VERSION = 0
-      mapped_box_set_size = 0
+      block_ids = 0
+      boxes = [(0,100),(99,199)]
+      local_indices = 0
+      mapped_box_set_size = 1
+      periodic_ids = 0
+      ranks = 1
    }
 }
 postbalance_BoxLevel_1 {
@@ -21,8 +26,8 @@ postbalance_BoxLevel_1 {
    mapped_boxes {
       HIER_BOX_CONTAINER_VERSION = 0
       block_ids = 0, 0
-      boxes = [(183,183),(290,335)], [(0,345),(164,377)]
-      local_indices = 0, 1
+      boxes = [(0,345),(164,377)], [(108,288),(182,344)]
+      local_indices = 0, 2
       mapped_box_set_size = 2
       periodic_ids = 0, 0
       ranks = 1, 1
@@ -37,12 +42,12 @@ postbalance_BoxLevel_2 {
    dim = 2
    mapped_boxes {
       HIER_BOX_CONTAINER_VERSION = 0
-      block_ids = 0, 0, 0, 0, 0, 0, 0
-      boxes = [(552,678),(569,1004)], [(543,867),(545,1010)], [(546,867),(551,1004)], [(870,654),(944,743)], [(867,525),(1004,569)], [(822,552),(866,569)], [(1005,525),(1019,545)]
-      local_indices = 9, 10, 11, 13, 16, 17, 19
-      mapped_box_set_size = 7
-      periodic_ids = 0, 0, 0, 0, 0, 0, 0
-      ranks = 1, 1, 1, 1, 1, 1, 1
+      block_ids = 0, 0, 0, 0, 0, 0
+      boxes = [(0,1041),(479,1130)], [(402,888),(491,1040)], [(492,888),(518,1031)], [(519,873),(542,1031)], [(570,792),(653,995)], [(792,570),(995,653)]
+      local_indices = 4, 5, 6, 7, 10, 11
+      mapped_box_set_size = 6
+      periodic_ids = 0, 0, 0, 0, 0, 0
+      ranks = 1, 1, 1, 1, 1, 1
    }
 }
 prebalance_BoxLevel_0 {
@@ -66,7 +71,12 @@ prebalance_BoxLevel_1 {
    dim = 2
    mapped_boxes {
       HIER_BOX_CONTAINER_VERSION = 0
-      mapped_box_set_size = 0
+      block_ids = 0, 0, 0
+      boxes = [(0,345),(164,377)], [(33,306),(107,344)], [(108,288),(182,344)]
+      local_indices = 0, 1, 2
+      mapped_box_set_size = 3
+      periodic_ids = 0, 0, 0
+      ranks = 1, 1, 1
    }
 }
 prebalance_BoxLevel_2 {
@@ -78,11 +88,11 @@ prebalance_BoxLevel_2 {
    dim = 2
    mapped_boxes {
       HIER_BOX_CONTAINER_VERSION = 0
-      block_ids = 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-      boxes = [(570,792),(653,995)], [(654,702),(749,944)], [(792,570),(995,653)], [(0,1041),(479,1130)], [(552,678),(569,1004)], [(543,867),(545,1010)], [(546,867),(551,1004)], [(750,654),(869,749)], [(870,654),(944,743)], [(750,750),(869,872)], [(867,525),(1004,569)], [(822,552),(866,569)], [(1005,525),(1019,545)]
-      local_indices = 2, 3, 6, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19
-      mapped_box_set_size = 13
-      periodic_ids = 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-      ranks = 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+      block_ids = 0, 0, 0, 0, 0
+      boxes = [(282,951),(401,1040)], [(0,1041),(479,1130)], [(402,888),(491,1040)], [(492,888),(518,1031)], [(519,873),(542,1031)]
+      local_indices = 1, 4, 5, 6, 7
+      mapped_box_set_size = 5
+      periodic_ids = 0, 0, 0, 0, 0
+      ranks = 1, 1, 1, 1, 1
    }
 }
