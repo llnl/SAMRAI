@@ -18,6 +18,8 @@
 #include "SAMRAI/tbox/Utilities.h"
 #include "SAMRAI/tbox/TimerManager.h"
 
+#include <cmath>
+
 #if !defined(__BGL_FAMILY__) && defined(__xlC__)
 /*
  * Suppress XLC warnings
@@ -33,6 +35,91 @@ namespace mesh {
 #define ROUND_TO_HI(a, b) ((a) - ((((a) % (b)) - (b)) % (b)))
 // Round a to the nearest lower integer divisible by b.  This should work even for a < 0.
 #define ROUND_TO_LO(a, b) ((a) - ((((a) % (b)) + (b)) % (b)))
+
+namespace {
+
+/*
+ *************************************************************************
+ * Decompose bursty around solid.  Optionally save the resulting boxes and
+ * optionally compute their combined split weight.
+ *************************************************************************
+ */
+double
+burstBoxImpl(
+   hier::BoxContainer* boxes,
+   const hier::Box& bursty,
+   const hier::Box& solid,
+   const PartitioningParams* pparams)
+{
+   /*
+    * This method lacks logic to handle the case of solid not being
+    * completely inside bursty.  That feature is not currently needed.
+    */
+   TBOX_ASSERT(bursty.contains(solid));
+
+   const hier::IntVector solid_size = solid.numberCells();
+
+   if (boxes) {
+      boxes->clear();
+   }
+   double total_weight = 0.0;
+   hier::Box cutme = bursty;
+   while (!cutme.isSpatiallyEqual(solid)) {
+
+      int cut_dir = 999999;
+      bool cut_above_solid = false; // Whether to slice off the piece above solid (vs below).
+      /*
+       * Find direction and place to cut.  To minimize slivers, cut
+       * from cutme the thickest slab (in direction normal to cut)
+       * possible.
+       */
+      int slab_thickness = 0;
+      for (tbox::Dimension::dir_t d = 0;
+           d < solid_size.getDim().getValue(); ++d) {
+         if (cutme.numberCells(d) > solid_size(d)) {
+            const int thickness_from_upper_cut = cutme.upper() (d)
+               - solid.upper() (d);
+            if (thickness_from_upper_cut > slab_thickness) {
+               slab_thickness = thickness_from_upper_cut;
+               cut_dir = d;
+               cut_above_solid = true;
+            }
+            const int thickness_from_lower_cut = solid.lower() (d)
+               - cutme.lower() (d);
+            if (thickness_from_lower_cut > slab_thickness) {
+               slab_thickness = thickness_from_lower_cut;
+               cut_dir = d;
+               cut_above_solid = false;
+            }
+         }
+      }
+      TBOX_ASSERT(cut_dir >= 0 && cut_dir < solid_size.getDim().getValue());
+
+      hier::Box removeme = cutme;
+      if (cut_above_solid) {
+         cutme.setUpper(static_cast<hier::Box::dir_t>(cut_dir),
+            solid.upper(static_cast<hier::Box::dir_t>(cut_dir)));
+         removeme.setLower(static_cast<hier::Box::dir_t>(cut_dir),
+            solid.upper(static_cast<hier::Box::dir_t>(cut_dir)) + 1);
+      } else {
+         cutme.setLower(static_cast<hier::Box::dir_t>(cut_dir),
+            solid.lower(static_cast<hier::Box::dir_t>(cut_dir)));
+         removeme.setUpper(static_cast<hier::Box::dir_t>(cut_dir),
+            solid.lower(static_cast<hier::Box::dir_t>(cut_dir)) - 1);
+      }
+
+      if (boxes) {
+         boxes->push_back(removeme);
+      }
+      if (pparams) {
+         total_weight += pparams->computeSplitWeight(removeme);
+      }
+   }
+
+   return total_weight;
+}
+
+}
 
 BalanceBoxBreaker::BalanceBoxBreaker(
    const PartitioningParams& pparams,
@@ -198,14 +285,21 @@ BalanceBoxBreaker::breakOffLoad(
    }
 
    /*
-    * Try cubic break.
+    * Skip cubic search for an adequate planar split in linear mode.
     */
+   const bool skip_cubic_search =
+      d_pparams->usingLinearLoad() &&
+      corner_weights.empty() &&
+      best_trial.d_breakoff.size() == 1 &&
+      best_trial.d_leftover.size() == 1 &&
+      best_trial.d_flags[3] &&
+      best_trial.d_width_score >= 1.0;
 
    TrialBreak cubic_trial(*d_pparams, threshold_width,
                           box, box_load, corner_weights, bad_cuts,
                           ideal_load_to_break, low_load, high_load);
 
-   if (breakOffLoad_cubic(cubic_trial)) {
+   if (!skip_cubic_search && breakOffLoad_cubic(cubic_trial)) {
 
       if (d_print_break_steps) {
          // Should move this if-block into breakOffLoad_cubic.
@@ -254,7 +348,7 @@ BalanceBoxBreaker::breakOffLoad(
          }
       }
 
-   } else {
+   } else if (!skip_cubic_search) {
       if (d_print_break_steps) {
          tbox::plog << "      breakOffLoad_cubic could not break "
                     << ideal_load_to_break << " from " << box
@@ -289,7 +383,8 @@ BalanceBoxBreaker::breakOffLoad(
  * Break off a load from a box by making a single planar cut across
  * the box's longest direction.
  *
- * Currently assuming uniform load of one unit per cell.
+ * Use normalized linear weights to locate cuts for the linear load model;
+ * otherwise estimate the cut location from the cell-count fraction.
  *
  * Return whether a successful break was made.
  *************************************************************************
@@ -353,8 +448,57 @@ BalanceBoxBreaker::breakOffLoad_planar(TrialBreak& trial) const
 
       const double ideal_fraction = static_cast<double>(trial.d_ideal_load) /
                                     static_cast<double>(trial.d_whole_box_load);
-      const double ideal_cut_length = ideal_fraction *
-                                      static_cast<double>(box_dims(brk_dir));
+      double ideal_cut_length = ideal_fraction *
+                                static_cast<double>(box_dims(brk_dir));
+
+      // ideal_cut_length is calculated to be consistent with load fraction if a linear load model is used
+      if (d_pparams->usingLinearLoad() && trial.d_corner_weights.empty()) {
+         const PartitioningParams::LoadModel& model = d_pparams->getLoadModel();
+         const hier::IntVector& ghost_width = model.getGhostWidth();
+         const double whole_length = static_cast<double>(box_dims(brk_dir));
+         double cross_section_cells = 1.0;
+         double transverse_grown_area = 1.0;
+         for (tbox::Dimension::dir_t dir = 0; dir < dim.getValue(); ++dir) {
+            if (dir != brk_dir) {
+               cross_section_cells *= static_cast<double>(box_dims(dir));
+               transverse_grown_area *= static_cast<double>(box_dims(dir)) +
+                  2.0 * static_cast<double>(ghost_width(dir));
+            }
+         }
+
+         // Match the strict minimum-size checks below and the cell minimum
+         // enforced by computeBreakData() for both pieces.
+         const double min_cut_length = tbox::MathUtilities<double>::Max(
+            static_cast<double>(d_pparams->getMinBoxSize()(brk_dir)) + 1.0,
+            std::ceil(static_cast<double>(d_pparams->getMinimumCellRequest()) /
+               cross_section_cells));
+         if (2.0 * min_cut_length > whole_length) {
+            continue;
+         }
+
+         // The slope is load per cell volume.  Multiplying by the transverse
+         // ghost-grown area gives load per unit length along this direction.
+         const double load_per_length = model.getSlope() * transverse_grown_area;
+         if (load_per_length > 0.0) {
+
+            //load(x) = load_per_length*x + end_load
+            const double end_load = model.getIntercept() +
+               2.0 * static_cast<double>(ghost_width(brk_dir)) * load_per_length;
+            // For length x, the chosen weight is k*x + c and the combined
+            // weight of both pieces is k*L + 2*c.  Invert the normalized
+            // fraction used by computeBreakOffLoad(), not the parent model.
+            const double total_weight = load_per_length * whole_length +
+               2.0 * end_load;
+            ideal_cut_length = (ideal_fraction * total_weight - end_load) /
+               load_per_length;
+         } else {
+            // With zero slope every planar split gets half the parent load.
+            ideal_cut_length = 0.5 * whole_length;
+         }
+         ideal_cut_length = tbox::MathUtilities<double>::Max(min_cut_length,
+            tbox::MathUtilities<double>::Min(ideal_cut_length,
+               whole_length - min_cut_length));
+      }
 
       /*
        * Try 4 different cuts for direction brk_dir:
@@ -895,62 +1039,7 @@ BalanceBoxBreaker::burstBox(
    const hier::Box& bursty,
    const hier::Box& solid)
 {
-   /*
-    * This method lacks logic to handle the case of solid not being
-    * completely inside bursty.  That feature is not currently needed.
-    */
-   TBOX_ASSERT(bursty.contains(solid));
-
-   const hier::IntVector solid_size = solid.numberCells();
-
-   boxes.clear();
-   hier::Box cutme = bursty;
-   while (!cutme.isSpatiallyEqual(solid)) {
-
-      int cut_dir = 999999;
-      bool cut_above_solid = false; // Whether to slice off the piece above solid (vs below).
-      /*
-       * Find direction and place to cut.  To minimize slivers, cut
-       * from cutme the thickest slab (in direction normal to cut)
-       * possible.
-       */
-      int slab_thickness = 0;
-      for (tbox::Dimension::dir_t d = 0; d < solid_size.getDim().getValue(); ++d) {
-         if (cutme.numberCells(d) > solid_size(d)) {
-            const int thickness_from_upper_cut = cutme.upper() (d)
-               - solid.upper() (d);
-            if (thickness_from_upper_cut > slab_thickness) {
-               slab_thickness = thickness_from_upper_cut;
-               cut_dir = d;
-               cut_above_solid = true;
-            }
-            const int thickness_from_lower_cut = solid.lower() (d)
-               - cutme.lower() (d);
-            if (thickness_from_lower_cut > slab_thickness) {
-               slab_thickness = thickness_from_lower_cut;
-               cut_dir = d;
-               cut_above_solid = false;
-            }
-         }
-      }
-      TBOX_ASSERT(cut_dir >= 0 && cut_dir < solid_size.getDim().getValue());
-
-      hier::Box removeme = cutme;
-      if (cut_above_solid) {
-         cutme.setUpper(static_cast<hier::Box::dir_t>(cut_dir),
-            solid.upper(static_cast<hier::Box::dir_t>(cut_dir)));
-         removeme.setLower(static_cast<hier::Box::dir_t>(cut_dir),
-            solid.upper(static_cast<hier::Box::dir_t>(cut_dir)) + 1);
-      } else {
-         cutme.setLower(static_cast<hier::Box::dir_t>(cut_dir),
-            solid.lower(static_cast<hier::Box::dir_t>(cut_dir)));
-         removeme.setUpper(static_cast<hier::Box::dir_t>(cut_dir),
-            solid.lower(static_cast<hier::Box::dir_t>(cut_dir)) - 1);
-      }
-
-      boxes.push_back(removeme);
-
-   }
+   (void)burstBoxImpl(&boxes, bursty, solid, 0);
 }
 
 /*
@@ -1085,7 +1174,7 @@ void BalanceBoxBreaker::TrialBreak::computeBreakData(
    }
    if (do_cut) {
       d_breakoff.push_back(box);
-      d_breakoff_load = computeBreakOffLoad(box);
+      d_breakoff_load = computeBreakOffLoad(box, &d_leftover);
    } else {
       d_leftover.clear(); 
       d_leftover.push_back(d_whole_box);
@@ -1101,19 +1190,49 @@ void BalanceBoxBreaker::TrialBreak::computeBreakData(
  *************************************************************************
  */
 double BalanceBoxBreaker::TrialBreak::computeBreakOffLoad(
-   const hier::Box& box)
+   const hier::Box& box,
+   const hier::BoxContainer* precomputed_leftover)
 {
+   TBOX_ASSERT(!d_whole_box.empty());
    double breakoff_load = 0.0;
 
    if (d_corner_weights.empty()) {
       /*
-       * If there is no corner weight information, the breakoff load is
-       * box.size() multiplied by the ratio of the whole load to the whole
-       * box size.
+       * If there is no corner weight information, apportion the existing
+       * load according to box size.  For the linear model, weight every
+       * resulting box by its ghost-grown size and per-box intercept.  The
+       * normalization preserves the load of the original box while
+       * accounting for the additional ghost regions created by the split.
        */
-      breakoff_load = (d_whole_box_load /
-                       static_cast<double>(d_whole_box.size())) *
-                      static_cast<double>(box.size());
+      const double breakoff_weight = d_pparams->computeSplitWeight(box);
+      if (!std::isfinite(breakoff_weight) || breakoff_weight <= 0.0) {
+         TBOX_ERROR("BalanceBoxBreaker cannot use a non-positive or "
+            << "non-finite breakoff load.\n");
+      }
+
+      double total_weight = d_pparams->computeSplitWeight(d_whole_box);
+      if (d_pparams->usingLinearLoad()) {
+         total_weight = breakoff_weight;
+         if (precomputed_leftover) {
+            for (hier::BoxContainer::const_iterator bi =
+                    precomputed_leftover->begin();
+                 bi != precomputed_leftover->end(); ++bi) {
+               total_weight += d_pparams->computeSplitWeight(*bi);
+            }
+         } else {
+            total_weight += burstBoxImpl(
+               0,
+               d_whole_box,
+               box,
+               d_pparams);
+         }
+      }
+
+      if (!std::isfinite(total_weight) || total_weight <= 0.0) {
+         TBOX_ERROR("BalanceBoxBreaker cannot apportion a non-positive or "
+            << "non-finite load after splitting a box.\n");
+      }
+      breakoff_load = d_whole_box_load * breakoff_weight / total_weight;
 
       if (breakoff_load < d_pparams->getArtificialMinimumLoad()) {
          breakoff_load = d_pparams->getArtificialMinimumLoad();

@@ -50,6 +50,14 @@ namespace mesh {
  * The default behavior of this class is to do uniform load balancing, treating
  * all cells of a level as having equal load value.
  *
+ * With linear loading, a candidate cascade pass is committed only when its
+ * maximum modeled rank load does not exceed the original maximum, up to
+ * roundoff.  The model is evaluated directly on the candidate boxes, including
+ * newly created ghosts and per-box costs.  Rejected split passes fall back to
+ * guarded whole-box redistribution.  This ceiling is established after any
+ * mandatory max-size cuts, applies to the uniform linear phase, and does not
+ * bound measured execution time or a subsequent non-uniform workload phase.
+ *
  * <b> Input Parameters </b>
  *
  * <b> Definitions: </b>
@@ -77,7 +85,28 @@ namespace mesh {
  *   Boolean parameter to turn on the optional voucher method for passing
  *   around workload during the cascade algorithm.  Note that non-uniform
  *   load balancing always uses the voucher method regardless of this
- *   parameter's value.
+ *   parameter's value.  Not supported together with using_linear_load.
+ *
+ *   - \b using_linear_load
+ *   Per-level boolean array.  If true for a level, the load of a box is
+ *   modeled as slope*(number of cells in the box grown by the ghost width)
+ *   + intercept, instead of the cell count.  If fewer values than levels
+ *   are given, the last value applies to all finer levels.
+ *
+ *   - \b linear_load_slope
+ *   Per-level array of slopes for the linear load model.  Must be
+ *   non-negative, and the modeled load of a minimum-size ghost-grown box
+ *   must be positive.  The last value applies to finer levels.
+ *
+ *   - \b linear_load_intercept
+ *   Per-level array of per-box intercepts for the linear load model.
+ *   The last value applies to finer levels.
+ *
+ *   - \b max_linear_load_iterations
+ *   Maximum number of split-producing passes made when the linear load
+ *   model is used.  A no-breaking correction pass follows and is not
+ *   counted in this limit.  Values greater than one request additional
+ *   passes to recompute loads of newly created boxes.
  *
  * <b> Details: </b> <br>
  * <table>
@@ -118,6 +147,38 @@ namespace mesh {
  *     <td>bool</td>
  *     <td>FALSE</td>
  *     <td>TRUE or FALSE</td>
+ *     <td>opt</td>
+ *     <td>Not written to restart. Value in input db used.</td>
+ *   </tr>
+ *   <tr>
+ *     <td>using_linear_load</td>
+ *     <td>bool[]</td>
+ *     <td>FALSE</td>
+ *     <td>TRUE or FALSE</td>
+ *     <td>opt</td>
+ *     <td>Not written to restart. Value in input db used.</td>
+ *   </tr>
+ *   <tr>
+ *     <td>linear_load_slope</td>
+ *     <td>double[]</td>
+ *     <td>1.0</td>
+ *     <td>0-</td>
+ *     <td>opt</td>
+ *     <td>Not written to restart. Value in input db used.</td>
+ *   </tr>
+ *   <tr>
+ *     <td>linear_load_intercept</td>
+ *     <td>double[]</td>
+ *     <td>0.0</td>
+ *     <td>Any value, with restriction that computed linear load for min box size size is > 0</td>
+ *     <td>opt</td>
+ *     <td>Not written to restart. Value in input db used.</td>
+ *   </tr>
+ *   <tr>
+ *     <td>max_linear_load_iterations</td>
+ *     <td>int</td>
+ *     <td>1</td>
+ *     <td>1-</td>
  *     <td>opt</td>
  *     <td>Not written to restart. Value in input db used.</td>
  *   </tr>
@@ -250,6 +311,30 @@ public:
    }
 
    /*!
+    * @brief Update per-level linear load model coefficients.
+    *
+    * If fewer values are provided than hierarchy levels, the last value is
+    * used for all finer levels.
+    */
+   void
+   updateLoadModelCoefficients(
+      const std::vector<bool>& using_linear_load,
+      const std::vector<double>& linear_load_slope,
+      const std::vector<double>& linear_load_intercept);
+
+   /*!
+    * @brief Select application patch data whose ghost widths contribute to
+    * the linear load model.
+    *
+    * The component-wise maximum ghost width of these registered data
+    * factories is used.  An empty list restores the fallback that considers
+    * all registered patch data.
+    */
+   void
+   setLinearLoadPatchDataIndices(
+      const std::vector<int>& data_ids);
+
+   /*!
     * @brief Configure the load balancer to use the data stored
     * in the hierarchy at the specified descriptor index
     * for estimating the workload on each cell.
@@ -336,6 +421,11 @@ private:
     */
    LoadType
    computeLocalLoad(
+      const hier::BoxLevel& box_level,
+      bool apply_load_model = true) const;
+
+   LoadType
+   computeLocalZones(
       const hier::BoxLevel& box_level) const;
 
    /*
@@ -346,13 +436,51 @@ private:
       const hier::PatchLevel& patch_level) const;
 
    /*!
+    * @brief Compute the geometric width corresponding to the ideal load.
+    */
+   double
+   computeIdealBoxWidth() const;
+
+   /*!
+    * @brief Re-run cascade partitioning until the recomputed modeled peak
+    * meets the balance tolerance.  A stable total with an imbalanced peak
+    * triggers whole-box correction, not successful convergence.
+    * For non-linear loading, this performs one cascade pass.
+    * Linear candidates are accepted only if their recomputed maximum
+    * rank load does not exceed the input maximum (up to roundoff).
+    */
+   void
+   partitionByCascadeIteratively(
+      hier::BoxLevel& balance_box_level,
+      hier::Connector* balance_to_reference,
+      bool use_vouchers,
+      const tbox::RankGroup& rank_group) const;
+
+   /*!
+    * @brief Try a linear-load cascade pass on private box/connector metadata.
+    *
+    * Commit only if the maximum unnormalized modeled rank load is no greater
+    * than original_max_load.  A rejected pass leaves the input metadata and
+    * reduced work parameters unchanged.  All ranks participate; no collective
+    * is introduced in the individual box-cutting or connector-update paths.
+    */
+   bool
+   partitionByCascadeWithLoadGuard(
+      hier::BoxLevel& balance_box_level,
+      hier::Connector* balance_to_reference,
+      bool allow_box_breaking,
+      const tbox::RankGroup& rank_group,
+      LoadType original_max_load) const;
+
+   /*!
     * *@brief Implements the cascade partitioner algorithm.
     */
    void
    partitionByCascade(
       hier::BoxLevel& balance_box_level,
       hier::Connector* balance_to_reference,
-      bool use_vouchers = false) const;
+      bool use_vouchers = false,
+      bool allow_box_breaking = true) const;
 
    /*!
     * @brief Update Connectors balance_box_level<==>reference.
@@ -417,6 +545,52 @@ private:
     * Set to 1 when not restricting.
     */
    hier::IntVector d_tile_size;
+
+   /*!
+    * @brief Per-level flags for using the linear load model.
+    *
+    * If fewer values are provided than hierarchy levels, the last
+    * value is used for all finer levels.
+    *
+    * See input parameter "using_linear_load".
+    */
+   std::vector<bool> d_using_linear_load;
+
+   /*!
+    * @brief Per-level slopes for the linear load model.
+    *
+    * If fewer values are provided than hierarchy levels, the last
+    * value is used for all finer levels.
+    *
+    * See input parameter "linear_load_slope".
+    */
+   std::vector<double> d_linear_load_slope;
+
+   /*!
+    * @brief Per-level intercepts for the linear load model.
+    *
+    * If fewer values are provided than hierarchy levels, the last
+    * value is used for all finer levels.
+    *
+    * See input parameter "linear_load_intercept".
+    */
+   std::vector<double> d_linear_load_intercept;
+
+   /*!
+    * @brief Application patch data used to derive the linear-load ghost
+    * width. An empty list means all registered patch data.
+    */
+   std::vector<int> d_linear_load_data_ids;
+
+   /*!
+    * @brief Maximum number of split-producing linear-load passes.
+    *
+    * The default value of one performs one split-producing pass followed by
+    * a no-breaking correction pass.  Values greater than one request
+    * additional convergence passes.  The correction pass is not included in
+    * this limit.
+    */
+   int d_max_linear_load_iterations;
 
    /*!
     * @brief Max number of processes the a single process may spread

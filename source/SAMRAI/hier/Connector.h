@@ -193,6 +193,26 @@ public:
    }
 
    /*!
+    * @brief Copy neighborhood data without changing context or transpose ownership.
+    *
+    * Unlike assignment, this preserves both transpose pointers and their
+    * ownership.  The caller must set/finalize the context to match the copied
+    * neighborhoods before using the Connector.
+    *
+    * @pre getParallelState() == other.getParallelState()
+    */
+   void
+   copyNeighborhoods(
+      const Connector& other)
+   {
+      TBOX_ASSERT(d_parallel_state == other.d_parallel_state);
+      d_relationships = other.d_relationships;
+      d_global_relationships = other.d_global_relationships;
+      d_global_data_up_to_date = false;
+      d_finalized = false;
+   }
+
+   /*!
     * @brief Returns true if the object has been finalized
     */
    bool
